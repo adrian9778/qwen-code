@@ -7,6 +7,7 @@
 import type {
   CompactionThresholds,
   CompressionStatus,
+  FindingsResultDisplay,
   MCPServerConfig,
   ThoughtSummary,
   ToolCallConfirmationDetails,
@@ -39,7 +40,7 @@ export enum StreamingState {
 }
 
 // Copied from server/src/core/turn.ts for CLI usage
-export enum GeminiEventType {
+export enum LlmEventType {
   Content = 'content',
   ToolCallRequest = 'tool_call_request',
   // Add other event types if the UI hook needs to handle them
@@ -73,6 +74,18 @@ export interface IndividualToolCallDisplay {
   callId: string;
   name: string;
   description: string;
+  /**
+   * Raw tool-call arguments, rendered inline under the header when
+   * `ui.showToolCallArgs` is on. `description` is only ever a human summary
+   * (`invocation.getDescription()`) — for most built-in tools it drops the
+   * actual parameters (Edit shows just the filename), which is what the
+   * setting exists to recover.
+   *
+   * Holds the same object reference as the scheduler's `request.args` — no
+   * copy, so it costs nothing in memory. Undefined on the daemon path, which
+   * never carries args across the boundary; the args row is then skipped.
+   */
+  args?: Record<string, unknown>;
   resultDisplay: ToolResultDisplay | string | undefined;
   visionBridgeNotice?: string;
   /**
@@ -84,6 +97,12 @@ export interface IndividualToolCallDisplay {
    * is only a count. Undefined → fall back to the summary.
    */
   detailedDisplay?: string;
+  /**
+   * The findings display a later report_findings call replaced. Kept so a
+   * rewind past the replacing call can restore this report's checklist;
+   * dropped by history compaction together with resultDisplay.
+   */
+  supersededFindingsDisplay?: FindingsResultDisplay;
   /** Inline images carried by this tool's persisted response parts. */
   images?: InlineImageData[];
   /** Images hidden after the per-row rendering limit. */
@@ -110,6 +129,58 @@ export interface CompressionProps {
    * older sessions, which are treated as 'summarize'.
    */
   compressionKind?: 'summarize' | 'fast';
+  /**
+   * Token-count provenance (#9309). The compression paths measure on
+   * different scales, so estimated numbers are rendered with a '~' prefix
+   * to keep consecutive banners from reading as lost context.
+   */
+  originalTokenCountIsEstimated?: boolean;
+  newTokenCountIsEstimated?: boolean;
+}
+
+/**
+ * Structured companion to the `/compress` sentences a command streams over ACP.
+ *
+ * The English sentence stays on the wire so text-only ACP hosts keep rendering
+ * something, but a host that owns its own UI language renders the outcome from
+ * this instead. Token counts travel as numbers (never preformatted) so the
+ * consumer picks its own grouping and estimated marker.
+ */
+export type ContextCompressionMeta =
+  | {
+      phase: 'progress';
+    }
+  | {
+      /**
+       * Terminal, like `done`: the fast path had nothing to strip. The session
+       * merges it into the progress block so the pending row is replaced in
+       * place, which is why it carries no counts.
+       */
+      phase: 'noop';
+    }
+  | {
+      phase: 'done';
+      originalTokenCount: number;
+      newTokenCount: number;
+      originalTokenCountIsEstimated?: boolean;
+      newTokenCountIsEstimated?: boolean;
+      /** Server-authored advisory; free-form text, not a translation key. */
+      warning?: string;
+    };
+
+/**
+ * A note about the invocation itself, emitted before the compression starts.
+ *
+ * It rides on its own `_meta` key rather than on `contextCompression`: the
+ * reducer folds a turn's text frames into one block and spreads `_meta` key by
+ * key, so a note sharing that key would be overwritten by the result frame that
+ * follows. A host that reads this key renders the note as its own row beside
+ * the compression it belongs to.
+ */
+export interface ContextCompressionNotice {
+  phase: 'notice';
+  /** Instruction budget the caller was clipped to. */
+  instructionsLimit: number;
 }
 
 export interface SummaryProps {
@@ -152,7 +223,7 @@ export type HistoryItemUser = HistoryItemBase & {
   sentToModel?: boolean;
 };
 
-export type HistoryItemGemini = HistoryItemBase & {
+export type HistoryItemLlm = HistoryItemBase & {
   type: 'gemini';
   text: string;
   images?: InlineImageData[];
@@ -160,20 +231,20 @@ export type HistoryItemGemini = HistoryItemBase & {
   timestamp?: number;
 };
 
-export type HistoryItemGeminiContent = HistoryItemBase & {
+export type HistoryItemLlmContent = HistoryItemBase & {
   type: 'gemini_content';
   text: string;
   images?: InlineImageData[];
   omittedImageCount?: number;
 };
 
-export type HistoryItemGeminiThought = HistoryItemBase & {
+export type HistoryItemLlmThought = HistoryItemBase & {
   type: 'gemini_thought';
   text: string;
   durationMs?: number;
 };
 
-export type HistoryItemGeminiThoughtContent = HistoryItemBase & {
+export type HistoryItemLlmThoughtContent = HistoryItemBase & {
   type: 'gemini_thought_content';
   text: string;
 };
@@ -372,6 +443,15 @@ export interface ToolDefinition {
   name: string;
   displayName: string;
   description?: string;
+  /** Omni media-policy tool that only runs via fixed policies: it is hidden
+   * from the model's declarations, so /tools annotates it for the human. */
+  fixedOnly?: boolean;
+  /**
+   * Registered, but its schema is not in the eager model request — the tool
+   * is reached on demand via `tool_search`. Set for `shouldDefer` tools and
+   * for tools the `tools.eager` allowlist omits (#9827, #10075).
+   */
+  deferred?: boolean;
 }
 
 export interface SkillDefinition {
@@ -444,8 +524,16 @@ export interface ContextCategoryBreakdown {
   builtinTools: number;
   mcpTools: number;
   memoryFiles: number;
+  /** Skill tool definition + the `<available_skills>` listing as sent + loaded bodies. */
   skills: number;
+  /** Startup prelude outside the skill listing: environment context, MCP server instructions, deferred-tools reminder. */
+  startupContext?: number;
+  /** Content estimate of the conversation after the startup prelude. */
   messages: number;
+  /** Provider total not accounted for by any category estimate. Categories plus this sum to `totalTokens`. */
+  unattributed?: number;
+  /** Provider-reported cached prefix. An annotation, not a category: the cached prefix spans several categories. */
+  cachedTokens?: number;
   freeSpace: number;
   /**
    * Distance from the auto-compaction threshold to the window edge.
@@ -475,7 +563,7 @@ export interface ContextMemoryDetail {
 
 export interface ContextSkillDetail {
   name: string;
-  /** Token cost of the skill listing (name+description) in the tool definition */
+  /** Token cost of this skill's entry in the `<available_skills>` listing as sent (after budget trimming) */
   tokens: number;
   /** Whether this skill has been invoked and its full body loaded into context */
   loaded?: boolean;
@@ -691,10 +779,10 @@ export type HistoryItemWithoutId =
   | HistoryItemUser
   | HistoryItemNotification
   | HistoryItemUserShell
-  | HistoryItemGemini
-  | HistoryItemGeminiContent
-  | HistoryItemGeminiThought
-  | HistoryItemGeminiThoughtContent
+  | HistoryItemLlm
+  | HistoryItemLlmContent
+  | HistoryItemLlmThought
+  | HistoryItemLlmThoughtContent
   | HistoryItemInfo
   | HistoryItemError
   | HistoryItemWarning
@@ -878,7 +966,7 @@ export interface ConsoleMessageItem {
 
 /**
  * Result type for a slash command that should immediately result in a prompt
- * being submitted to the Gemini model.
+ * being submitted to the model.
  */
 export interface SubmitPromptResult {
   type: 'submit_prompt';
@@ -895,7 +983,7 @@ export interface SubmitPromptResult {
 }
 
 /**
- * Defines the result of the slash command processor for its consumer (useGeminiStream).
+ * Defines the result of the slash command processor for its consumer (useLlmStream).
  */
 export type SlashCommandProcessorResult =
   | {

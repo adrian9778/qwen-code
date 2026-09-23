@@ -12,7 +12,11 @@ import {
   extractSessionListItems,
   QwenAgentManager,
 } from './qwenAgentManager.js';
-import type { ModelInfo } from '@agentclientprotocol/sdk';
+import type {
+  ModelInfo,
+  RequestPermissionRequest,
+} from '@agentclientprotocol/sdk';
+import type { AskUserQuestionRequest } from '../types/acpTypes.js';
 
 vi.mock('vscode', () => ({
   window: {
@@ -59,6 +63,55 @@ describe('extractSessionListItems', () => {
     expect(extractSessionListItems({ sessions: 'not-array' })).toEqual([]);
     expect(extractSessionListItems({ items: 123 })).toEqual([]);
     expect(extractSessionListItems({})).toEqual([]);
+  });
+});
+
+describe('QwenAgentManager input fallbacks', () => {
+  it('cancels when no input callbacks are registered', async () => {
+    const manager = new QwenAgentManager();
+    const connection = (
+      manager as unknown as {
+        connection: {
+          onPermissionRequest: (
+            request: RequestPermissionRequest,
+          ) => Promise<{ optionId: string }>;
+          onAskUserQuestion: (
+            request: AskUserQuestionRequest,
+          ) => Promise<{ optionId: string }>;
+        };
+      }
+    ).connection;
+
+    await expect(
+      connection.onPermissionRequest({
+        sessionId: 'session-1',
+        options: [
+          {
+            optionId: 'proceed_once',
+            name: 'Allow once',
+            kind: 'allow_once',
+          },
+          {
+            optionId: 'reject_once',
+            name: 'Reject',
+            kind: 'reject_once',
+          },
+        ],
+        toolCall: {
+          toolCallId: 'tool-call-1',
+          title: 'Run command',
+          kind: 'execute',
+          status: 'pending',
+        },
+      }),
+    ).resolves.toEqual({ optionId: 'cancel' });
+
+    await expect(
+      connection.onAskUserQuestion({
+        sessionId: 'session-1',
+        questions: [],
+      }),
+    ).resolves.toEqual({ optionId: 'cancel' });
   });
 });
 
@@ -226,5 +279,59 @@ describe('QwenAgentManager.getSessionMessages', () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('QwenAgentManager session-update transcript forwarding', () => {
+  function fireSessionUpdate(
+    manager: QwenAgentManager,
+    notification: Record<string, unknown>,
+  ): void {
+    const connection = (
+      manager as unknown as {
+        connection: { onSessionUpdate?: (data: never) => void };
+      }
+    ).connection;
+    connection.onSessionUpdate?.(notification as never);
+  }
+
+  it('forwards live session updates verbatim to onTranscriptUpdate', () => {
+    const manager = new QwenAgentManager();
+    const onTranscriptUpdate = vi.fn();
+    manager.onTranscriptUpdate(onTranscriptUpdate);
+
+    const notification = {
+      sessionId: 'session-1',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'live chunk' },
+      },
+    };
+    fireSessionUpdate(manager, notification);
+
+    expect(onTranscriptUpdate).toHaveBeenCalledWith(notification);
+  });
+
+  it('forwards rehydrating session updates verbatim to onTranscriptUpdate', () => {
+    const manager = new QwenAgentManager();
+    const onTranscriptUpdate = vi.fn();
+    manager.onTranscriptUpdate(onTranscriptUpdate);
+    (
+      manager as unknown as { rehydratingSessionId: string | null }
+    ).rehydratingSessionId = 'session-1';
+
+    const notification = {
+      sessionId: 'session-1',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'rehydrated chunk' },
+      },
+    };
+    fireSessionUpdate(manager, notification);
+
+    // Rehydration additionally maps chunks onto discrete onMessage calls,
+    // but the raw notification must still reach the transcript feed
+    // unchanged so the WebShell timeline sees history replay frames.
+    expect(onTranscriptUpdate).toHaveBeenCalledWith(notification);
   });
 });

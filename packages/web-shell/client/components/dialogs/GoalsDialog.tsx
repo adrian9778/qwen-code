@@ -10,12 +10,15 @@ import { canResumeGoal } from '../../utils/goalGate';
 import {
   useWorkspaceActions,
   type DaemonGoal,
-} from '@qwen-code/webui/daemon-react-sdk';
+} from '@qwen-code/web-shell/daemon-react-sdk';
 import { Pause, Pencil, Play, Trash2 } from 'lucide-react';
 import { useI18n } from '../../i18n';
 import { DialogShell } from './DialogShell';
-import { formatRuntime } from '../../utils/formatRuntime';
-import { getGoalActiveTimeMs } from '../GoalStatusStrip';
+import {
+  getGoalActiveTimeLabel,
+  getGoalActiveTimeMs,
+  getGoalTokenLabel,
+} from '../GoalStatusStrip';
 import styles from './GoalsDialog.module.css';
 
 /**
@@ -367,10 +370,10 @@ export function GoalsDialog({
           // pause/resume are gated.
           const canEdit = goal.status !== 'complete';
           const canPause = goal.status === 'active';
-          // An evidence-limited stop is terminal for resume: the reducer rejects it
-          // with an invalid-transition 409, so the control must not be offered.
           // Shared with `GoalStatusStrip` so the two gates cannot drift apart.
           const canResume = canResumeGoal(goal);
+          const tokenLabel = getGoalTokenLabel(goal, t);
+          const activeTimeMs = getGoalActiveTimeMs(item.snapshot, now);
           return (
             <div key={item.sessionId} className={styles.card} role="listitem">
               <div className={styles.cardHeader}>
@@ -447,16 +450,28 @@ export function GoalsDialog({
                 <span className={styles.meta} data-testid="goal-activity">
                   {t(`goal.activity.${item.snapshot.activity}`)}
                 </span>
-                <span className={styles.meta}>
+                <span className={styles.meta} data-testid="goal-turns">
                   {goal.turnCount > 0
-                    ? t(goal.turnCount === 1 ? 'goal.turn' : 'goal.turns', {
-                        count: goal.turnCount,
-                      })
+                    ? goal.turnBudget === undefined
+                      ? t(goal.turnCount === 1 ? 'goal.turn' : 'goal.turns', {
+                          count: goal.turnCount,
+                        })
+                      : t('goal.turnsOfBudget', {
+                          count: goal.turnCount,
+                          budget: goal.turnBudget,
+                        })
                     : t('goals.notYetEvaluated')}
                 </span>
-                <span className={styles.meta} data-testid="goal-elapsed">
-                  {formatRuntime(getGoalActiveTimeMs(item.snapshot, now))}
-                </span>
+                {tokenLabel ? (
+                  <span className={styles.meta} data-testid="goal-tokens">
+                    {tokenLabel}
+                  </span>
+                ) : null}
+                {activeTimeMs > 0 && (
+                  <span className={styles.meta} data-testid="goal-elapsed">
+                    {getGoalActiveTimeLabel(goal, activeTimeMs, t)}
+                  </span>
+                )}
                 <button
                   type="button"
                   className={styles.sessionLink}

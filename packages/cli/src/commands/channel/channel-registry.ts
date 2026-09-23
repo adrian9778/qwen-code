@@ -4,6 +4,7 @@ import type {
   ChannelPlugin,
   SessionScope,
 } from '@qwen-code/channel-base';
+import { CHANNEL_OUTPUT_MODE_FIELD } from '@qwen-code/channel-base';
 
 export interface ChannelTypeDescriptor {
   type: string;
@@ -80,6 +81,7 @@ const SESSION_SCOPE_OPTIONS: ReadonlyArray<{
 function managementFieldsWithSharedControls(
   fields: readonly ChannelConfigFieldDescriptor[],
   defaultSessionScope: SessionScope,
+  supportsOutputMode: boolean,
 ): readonly ChannelConfigFieldDescriptor[] {
   const declared = new Set(fields.map((field) => field.key));
   const normalizedFields = fields.map((field) =>
@@ -89,6 +91,7 @@ function managementFieldsWithSharedControls(
   );
   return [
     ...normalizedFields,
+    ...(supportsOutputMode ? [CHANNEL_OUTPUT_MODE_FIELD] : []),
     ...SHARED_ACCESS_FIELDS.filter((field) => !declared.has(field.key)),
     ...(declared.has('sessionScope')
       ? []
@@ -102,6 +105,29 @@ function managementFieldsWithSharedControls(
             description:
               'Controls how conversations share persistent agent sessions',
             options: SESSION_SCOPE_OPTIONS,
+          },
+        ]),
+    ...(declared.has('multiSession')
+      ? []
+      : [
+          {
+            key: 'multiSession',
+            label: 'Named Sessions',
+            kind: 'boolean' as const,
+            description:
+              'Retain an owner-scoped catalog of named tasks in daemon-managed mode',
+          },
+        ]),
+    ...(declared.has('instructions')
+      ? []
+      : [
+          {
+            key: 'instructions',
+            label: 'Instructions',
+            kind: 'string' as const,
+            multiline: true,
+            description:
+              'Guidance injected into each channel session context; some channels replace their own default guidance when this is set',
           },
         ]),
   ];
@@ -144,6 +170,11 @@ function assertManagementField(
   if (!nested && field.key === 'type') {
     throw new Error(
       `Channel field "${path}" cannot use the reserved key "type".`,
+    );
+  }
+  if (!nested && field.key === 'outputMode') {
+    throw new Error(
+      'Channel field "outputMode" is shared; declare supportsOutputMode instead.',
     );
   }
   if (typeof field.label !== 'string' || field.label.length === 0) {
@@ -288,6 +319,7 @@ function ensureBuiltins(): Promise<void> {
         { name: 'telegram', promise: import('@qwen-code/channel-telegram') },
         { name: 'weixin', promise: import('@qwen-code/channel-weixin') },
         { name: 'dingtalk', promise: import('@qwen-code/channel-dingtalk') },
+        { name: 'dws', promise: import('@qwen-code/channel-dws') },
         { name: 'wecom', promise: import('@qwen-code/channel-wecom') },
         { name: 'feishu', promise: import('@qwen-code/channel-feishu') },
         { name: 'qqbot', promise: import('@qwen-code/channel-qqbot') },
@@ -375,7 +407,13 @@ export async function supportedChannelCatalog(): Promise<
 > {
   await ensureBuiltins();
   return [...registry.values()].map(
-    ({ channelType, displayName, management, defaultSessionScope }) => ({
+    ({
+      channelType,
+      displayName,
+      management,
+      defaultSessionScope,
+      supportsOutputMode,
+    }) => ({
       type: channelType,
       displayName,
       manageable: management !== undefined,
@@ -383,6 +421,7 @@ export async function supportedChannelCatalog(): Promise<
         ? managementFieldsWithSharedControls(
             management.fields,
             defaultSessionScope ?? 'user',
+            supportsOutputMode === true,
           )
         : [],
     }),

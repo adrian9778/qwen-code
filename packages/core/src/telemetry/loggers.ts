@@ -40,6 +40,7 @@ import {
   EVENT_MODEL_SLASH_COMMAND,
   EVENT_EXTENSION_DISABLE,
   EVENT_SUBAGENT_EXECUTION,
+  EVENT_GOAL_STATE,
   EVENT_MALFORMED_JSON_RESPONSE,
   EVENT_INVALID_CHUNK,
   EVENT_AUTH,
@@ -53,6 +54,7 @@ import {
   EVENT_SPECULATION,
   EVENT_WORKFLOW_KEYWORD,
   EVENT_WORKFLOW_RUN,
+  EVENT_WORKFLOW_SIZE_WARNING,
   EVENT_MEMORY_EXTRACT,
   EVENT_MEMORY_DREAM,
   EVENT_MEMORY_RECALL,
@@ -70,6 +72,7 @@ import {
   recordInvalidChunk,
   recordModelSlashCommand,
   recordSubagentExecutionMetrics,
+  recordGoalStateMetrics,
   recordTokenUsageMetrics,
   recordToolCallMetrics,
   recordToolExecutionMetrics,
@@ -118,6 +121,7 @@ import type {
   ExtensionInstallEvent,
   ModelSlashCommandEvent,
   SubagentExecutionEvent,
+  GoalStateEvent,
   MalformedJsonResponseEvent,
   InvalidChunkEvent,
   AuthEvent,
@@ -130,13 +134,14 @@ import type {
   SpeculationEvent,
   WorkflowKeywordEvent,
   WorkflowRunEvent,
+  WorkflowSizeWarningEvent,
   MemoryExtractEvent,
   MemoryDreamEvent,
   MemoryRecallEvent,
   MemoryRecallDeliveryEvent,
 } from './types.js';
 import type { HookCallEvent } from './types.js';
-import type { UiEvent } from './uiTelemetry.js';
+import type { UiEvent, UiSubagentIdentity } from './uiTelemetry.js';
 import { uiTelemetryService } from './uiTelemetry.js';
 import { apiActivityTracker } from './api-activity-tracker.js';
 import { recordTokenUsageFromApiResponseBestEffort } from '../services/tokenUsageService.js';
@@ -522,9 +527,17 @@ export function logApiError(
   config: Config,
   event: ApiErrorEvent,
   sessionId?: string,
+  uiSubagentIdentity?: UiSubagentIdentity,
 ): void {
   const uiEvent = {
     ...event,
+    ...(uiSubagentIdentity
+      ? {
+          subagent_id: uiSubagentIdentity.id,
+          subagent_type: uiSubagentIdentity.type,
+          subagent_task_name: uiSubagentIdentity.taskName,
+        }
+      : {}),
     'event.name': EVENT_API_ERROR,
     'event.timestamp': new Date().toISOString(),
   } as UiEvent;
@@ -599,9 +612,17 @@ export function logApiResponse(
   config: Config,
   event: ApiResponseEvent,
   sessionId?: string,
+  uiSubagentIdentity?: UiSubagentIdentity,
 ): void {
   const uiEvent = {
     ...event,
+    ...(uiSubagentIdentity
+      ? {
+          subagent_id: uiSubagentIdentity.id,
+          subagent_type: uiSubagentIdentity.type,
+          subagent_task_name: uiSubagentIdentity.taskName,
+        }
+      : {}),
     'event.name': EVENT_API_RESPONSE,
     'event.timestamp': new Date().toISOString(),
   } as UiEvent;
@@ -968,7 +989,7 @@ export function logContentRetryFailure(
 /**
  * Phase 4b — Emits an HTTP-status retry event fired from `retryWithBackoff`
  * at an LLM call site (via the `onRetry` callback opt-in). Distinct from
- * `logContentRetry`, which is fired by `geminiChat`'s content-recovery loop.
+ * `logContentRetry`, which is fired by `llmChat`'s content-recovery loop.
  *
  * Fan-out (sink 0 fires first, before the SDK guard, so retries are counted
  * even with telemetry off; sinks 1–3 match the `logContentRetry` shape):
@@ -1027,6 +1048,26 @@ export function logSubagentExecution(
     event.status,
     event.terminate_reason,
   );
+}
+
+export function logGoalState(config: Config, event: GoalStateEvent): void {
+  QwenLogger.getInstance(config)?.logGoalStateEvent(event);
+  if (!isTelemetrySdkInitialized()) return;
+
+  const attributes: LogAttributes = {
+    ...getCommonAttributes(config),
+    ...event,
+    'event.name': EVENT_GOAL_STATE,
+    'event.timestamp': new Date().toISOString(),
+  };
+
+  const logger = logs.getLogger(SERVICE_NAME);
+  const logRecord: LogRecord = {
+    body: `Goal ${event.cause}.`,
+    attributes,
+  };
+  logger.emit(logRecord);
+  recordGoalStateMetrics(config, event);
 }
 
 export function logModelSlashCommand(
@@ -1446,12 +1487,39 @@ export function logWorkflowRun(config: Config, event: WorkflowRunEvent): void {
     status: event.status,
     agents_dispatched: event.agents_dispatched,
     agents_completed: event.agents_completed,
+    agents_failed: event.agents_failed,
+    agents_cached: event.agents_cached,
+    agents_respawned: event.agents_respawned,
     phase_count: event.phase_count,
     tokens_spent: event.tokens_spent,
     duration_ms: event.duration_ms,
   };
   const logger = logs.getLogger(SERVICE_NAME);
   logger.emit({ body: `Workflow run ${event.status}.`, attributes });
+}
+
+export function logWorkflowSizeWarning(
+  config: Config,
+  event: WorkflowSizeWarningEvent,
+): void {
+  if (!isTelemetrySdkInitialized()) return;
+  const attributes: LogAttributes = {
+    ...getCommonAttributes(config),
+    'event.name': EVENT_WORKFLOW_SIZE_WARNING,
+    'event.timestamp': event['event.timestamp'],
+    axis: event.axis,
+    scheduled_agents: event.scheduled_agents,
+    total_tokens: event.total_tokens,
+    projected_tokens: event.projected_tokens,
+    agent_cap: event.agent_cap,
+    token_cap: event.token_cap,
+    cap_from_guideline: event.cap_from_guideline,
+  };
+  const logger = logs.getLogger(SERVICE_NAME);
+  logger.emit({
+    body: `Workflow run flagged as large (${event.axis}).`,
+    attributes,
+  });
 }
 
 // ─── Auto-Memory Log Functions ───────────────────────────────────────────────

@@ -8,17 +8,19 @@ import type { PartListUnion } from '@google/genai';
 import {
   parseSlashCommand,
   parseStackedSlashCommands,
-} from './utils/commands.js';
+} from './ui/commands/commands.js';
 import {
   Logger,
   uiTelemetryService,
   type Config,
   type GoalStateCause,
   type GoalStateResponse,
+  type ToolArtifact,
   createDebugLogger,
   recordSkillInvocation,
 } from '@qwen-code/qwen-code-core';
 import { CommandService } from './services/CommandService.js';
+import { commandRestrictionNames } from './services/commandUtils.js';
 import { BuiltinCommandLoader } from './services/BuiltinCommandLoader.js';
 import { BundledSkillLoader } from './services/BundledSkillLoader.js';
 import { FileCommandLoader } from './services/FileCommandLoader.js';
@@ -35,12 +37,21 @@ import {
   type SlashCommand,
   type SlashCommandActionReturn,
   type ExecutionMode,
+  type NonInteractiveSlashCommandPolicy,
 } from './ui/commands/types.js';
 import { createNonInteractiveUI } from './ui/noninteractive/nonInteractiveUi.js';
-import type { HistoryItemWithoutId } from './ui/types.js';
+import type {
+  ContextCompressionMeta,
+  ContextCompressionNotice,
+  HistoryItemWithoutId,
+} from './ui/types.js';
 import type { LoadedSettings } from './config/settings.js';
 import type { SessionStatsState } from './ui/contexts/SessionContext.js';
 import { t } from './i18n/index.js';
+import {
+  isSshSessionCommandAllowed,
+  SSH_SLASH_COMMAND_POLICY,
+} from './acp-integration/ssh-workspace-guards.js';
 import {
   appendUserPromptExpansionAdditionalContext,
   formatUserPromptExpansionBlockedMessage,
@@ -53,6 +64,20 @@ type CommandServiceInstance = Awaited<ReturnType<typeof CommandService.create>>;
 
 function getSkillCommandName(command: SlashCommand): string {
   return command.skillDetail?.name ?? command.name;
+}
+
+export function isCommandAllowedByPolicy(
+  command: Pick<SlashCommand, 'kind' | 'name'>,
+  policy?: NonInteractiveSlashCommandPolicy,
+): boolean {
+  if (
+    policy === SSH_SLASH_COMMAND_POLICY &&
+    !isSshSessionCommandAllowed(command)
+  )
+    return false;
+  if (!policy || command.kind !== CommandKind.BUILT_IN) return true;
+  if (command.name === 'clear' && !policy.allowSessionReset) return false;
+  return !policy.blockedBuiltinCommandNames.includes(command.name);
 }
 
 /**
@@ -79,12 +104,20 @@ export type NonInteractiveSlashCommandResult = (
       type: 'message';
       messageType: 'info' | 'warning' | 'error';
       content: string;
+      artifacts?: ToolArtifact[];
       outputHistoryItems?: HistoryItemWithoutId[];
     }
   | {
       type: 'stream_messages';
       messages: AsyncGenerator<
-        { messageType: 'info' | 'warning' | 'error'; content: string },
+        {
+          messageType: 'info' | 'warning' | 'error';
+          content: string;
+          /** See {@link ContextCompressionMeta}; set by the compression commands. */
+          contextCompression?: ContextCompressionMeta;
+          /** See {@link ContextCompressionNotice}; the note keeps its own key. */
+          contextCompressionNotice?: ContextCompressionNotice;
+        },
         void,
         unknown
       >;
@@ -156,6 +189,7 @@ function handleCommandResult(
         type: 'message',
         messageType: result.messageType,
         content: result.content,
+        ...(result.artifacts?.length ? { artifacts: result.artifacts } : {}),
         ...(outputHistoryItems?.length ? { outputHistoryItems } : {}),
       };
 
@@ -296,22 +330,30 @@ async function registerModelInvocableCommands(
   config: Config,
   executionMode: ExecutionMode,
   settings?: LoadedSettings,
+  executionPolicy?: NonInteractiveSlashCommandPolicy,
 ): Promise<void> {
   if (!settings) {
     return;
   }
 
   config.setModelInvocableCommandsProvider(() =>
-    commandService.getModelInvocableCommands().map((cmd) => ({
-      name: cmd.name,
-      description: cmd.modelDescription ?? cmd.description,
-    })),
+    commandService
+      .getModelInvocableCommands()
+      .filter((cmd) => isCommandAllowedByPolicy(cmd, executionPolicy))
+      .map((cmd) => ({
+        name: cmd.name,
+        description: cmd.modelDescription ?? cmd.description,
+      })),
   );
 
   config.setModelInvocableCommandsExecutor(
     async (name: string, args: string = '') => {
       const commands = commandService.getModelInvocableCommands();
-      const cmd = commands.find((c) => c.name === name);
+      const cmd = commands.find(
+        (candidate) =>
+          candidate.name === name &&
+          isCommandAllowedByPolicy(candidate, executionPolicy),
+      );
       if (!cmd?.action) return null;
       const minimalContext = {
         executionMode,
@@ -321,6 +363,7 @@ async function registerModelInvocableCommands(
           args,
         },
         services: { config, settings, logger: null },
+        ...(executionPolicy ? { executionPolicy } : {}),
       } as unknown as CommandContext;
       const result = await cmd.action(minimalContext, args);
       if (!result || result.type !== 'submit_prompt') return null;
@@ -384,11 +427,15 @@ export const handleSlashCommand = async (
   config: Config,
   settings: LoadedSettings,
   sessionHooks?: NonInteractiveSlashCommandSessionHooks,
+  executionPolicy?: NonInteractiveSlashCommandPolicy,
 ): Promise<NonInteractiveSlashCommandResult> => {
   const trimmed = rawQuery.trim();
   if (!trimmed.startsWith('/')) {
     return { type: 'no_command' };
   }
+
+  const sshWorkspace = Boolean(config.getExecutionEnvironment?.());
+  if (sshWorkspace) executionPolicy = SSH_SLASH_COMMAND_POLICY;
 
   const isAcpMode = config.getExperimentalZedIntegration();
   const isInteractive = config.isInteractive();
@@ -400,14 +447,16 @@ export const handleSlashCommand = async (
       : 'non_interactive';
 
   // Load all commands to check if the command exists but is not allowed
-  const allLoaders = [
-    new McpPromptLoader(config),
-    new BuiltinCommandLoader(config),
-    new BundledSkillLoader(config),
-    new SkillCommandLoader(config),
-    new SavedWorkflowLoader(config),
-    new FileCommandLoader(config),
-  ];
+  const allLoaders = sshWorkspace
+    ? [new BuiltinCommandLoader(config)]
+    : [
+        new McpPromptLoader(config),
+        new BuiltinCommandLoader(config),
+        new BundledSkillLoader(config),
+        new SkillCommandLoader(config),
+        new SavedWorkflowLoader(config),
+        new FileCommandLoader(config),
+      ];
 
   // Build the disabled-command set (case-insensitive).
   const disabledSlashCommandsRaw = config.getDisabledSlashCommands();
@@ -416,9 +465,14 @@ export const handleSlashCommand = async (
     const trimmed = name.trim();
     if (trimmed) disabledNameSet.add(trimmed.toLowerCase());
   }
-  const isDisabled = (cmd: { name: string; altNames?: readonly string[] }) =>
-    disabledNameSet.has(cmd.name.toLowerCase()) ||
-    (cmd.altNames ?? []).some((a) => disabledNameSet.has(a.toLowerCase()));
+  // The same matcher the gate below uses (`CommandService.create` filters with
+  // it), so this surface can neither report a command as blocked when it isn't
+  // nor stay silent when it is: a skill command's registry name carries the
+  // extension prefix while an existing `slashCommands.disabled` entry may hold
+  // the bare authored name.
+  const isDisabled = (
+    cmd: Pick<SlashCommand, 'name' | 'altNames' | 'skillDetail'>,
+  ) => commandRestrictionNames(cmd).some((name) => disabledNameSet.has(name));
 
   // Load the full command set (unfiltered by the denylist) so that the
   // fallback existence check below can distinguish a disabled command from a
@@ -441,11 +495,15 @@ export const handleSlashCommand = async (
     config,
     executionMode,
     settings,
+    executionPolicy,
   );
   const allCommands = allCommandService.getCommands();
   const filteredCommands = commandService
     .getCommandsForMode(executionMode)
-    .filter((cmd) => !isDisabled(cmd));
+    .filter(
+      (cmd) =>
+        !isDisabled(cmd) && isCommandAllowedByPolicy(cmd, executionPolicy),
+    );
 
   // First, try to parse with filtered commands
   const { commandToExecute, args } = parseSlashCommand(
@@ -466,6 +524,7 @@ export const handleSlashCommand = async (
       if (!skill.action) continue;
       const skillContext = {
         executionMode,
+        ...(executionPolicy ? { executionPolicy } : {}),
         invocation: {
           raw: `/${skill.name}`,
           name: skill.name,
@@ -556,6 +615,15 @@ export const handleSlashCommand = async (
           originalType: 'filtered_command',
         };
       }
+      if (!isCommandAllowedByPolicy(knownCommand, executionPolicy)) {
+        return {
+          type: 'unsupported',
+          reason: t('The command "/{{command}}" is not available here.', {
+            command: typedToken,
+          }),
+          originalType: 'unsupported_action',
+        };
+      }
       // Command exists but is not allowed in this mode
       return {
         type: 'unsupported',
@@ -600,6 +668,7 @@ export const handleSlashCommand = async (
 
   const context: CommandContext = {
     executionMode,
+    ...(executionPolicy ? { executionPolicy } : {}),
     abortSignal:
       commandToExecute.name === 'advisor' ? abortController.signal : undefined,
     services: {
@@ -702,16 +771,21 @@ export const getAvailableCommands = async (
   abortSignal: AbortSignal,
   mode: ExecutionMode = 'acp',
   settings?: LoadedSettings,
+  executionPolicy?: NonInteractiveSlashCommandPolicy,
 ): Promise<SlashCommand[]> => {
   try {
-    const loaders = [
-      new McpPromptLoader(config),
-      new BuiltinCommandLoader(config),
-      new BundledSkillLoader(config),
-      new SkillCommandLoader(config),
-      new SavedWorkflowLoader(config),
-      new FileCommandLoader(config),
-    ];
+    const sshWorkspace = Boolean(config.getExecutionEnvironment?.());
+    if (sshWorkspace) executionPolicy = SSH_SLASH_COMMAND_POLICY;
+    const loaders = sshWorkspace
+      ? [new BuiltinCommandLoader(config)]
+      : [
+          new McpPromptLoader(config),
+          new BuiltinCommandLoader(config),
+          new BundledSkillLoader(config),
+          new SkillCommandLoader(config),
+          new SavedWorkflowLoader(config),
+          new FileCommandLoader(config),
+        ];
 
     const disabledSlashCommands = config.getDisabledSlashCommands();
     const commandService = await CommandService.create(
@@ -726,8 +800,13 @@ export const getAvailableCommands = async (
       config,
       mode,
       settings,
+      executionPolicy,
     );
-    return commandService.getCommandsForMode(mode) as SlashCommand[];
+    return commandService
+      .getCommandsForMode(mode)
+      .filter((command) =>
+        isCommandAllowedByPolicy(command, executionPolicy),
+      ) as SlashCommand[];
   } catch (error) {
     // Handle errors gracefully - log and return empty array
     debugLogger.error('Error loading available commands:', error);

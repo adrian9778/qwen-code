@@ -7,6 +7,7 @@
 import * as fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response } from 'express';
+import { isWithinRoot } from '../config/path-comparison.js';
 import { canonicalizeWorkspace } from './acp-session-bridge.js';
 import type {
   WorkspaceEntry,
@@ -27,8 +28,8 @@ export function resolveWorkspaceEntryFromParam(
   paramName = 'workspace',
 ): WorkspaceEntry | null {
   const selector = req.params[paramName] ?? '';
-  const byId = registry.getEntryByWorkspaceId(selector);
-  if (byId) return byId;
+  const entry = resolveWorkspaceEntryBySelector(registry, selector);
+  if (entry) return entry;
 
   if (!isPortableAbsolutePath(selector)) {
     res.status(400).json({
@@ -37,6 +38,17 @@ export function resolveWorkspaceEntryFromParam(
     });
     return null;
   }
+  sendWorkspaceMismatch(res, registry);
+  return null;
+}
+
+export function resolveWorkspaceEntryBySelector(
+  registry: WorkspaceRegistry,
+  selector: string,
+): WorkspaceEntry | undefined {
+  const byId = registry.getEntryByWorkspaceId(selector);
+  if (byId) return byId;
+  if (!isPortableAbsolutePath(selector)) return undefined;
 
   const exact = registry.getEntryByWorkspaceCwd(selector);
   if (exact) return exact;
@@ -57,18 +69,13 @@ export function resolveWorkspaceEntryFromParam(
     }
   }
   const normalizedSelector = normalizePortableAbsolutePath(selector);
-  const entry = registry
+  return registry
     .listEntries()
     .find(
       (candidate) =>
         normalizePortableAbsolutePath(candidate.workspaceCwd) ===
         normalizedSelector,
     );
-  if (!entry) {
-    sendWorkspaceMismatch(res, registry);
-    return null;
-  }
-  return entry;
 }
 
 export function isPortableAbsolutePath(value: string): boolean {
@@ -174,6 +181,22 @@ export function resolveWorkspaceRuntimeFromParam(
     return null;
   }
   return runtime;
+}
+
+export function resolveTrustedRuntime(
+  registry: WorkspaceRegistry,
+  req: Request,
+  res: Response,
+  paramName = 'workspace',
+): WorkspaceRuntime | null {
+  const runtime = resolveWorkspaceRuntimeFromParam(
+    registry,
+    req,
+    res,
+    paramName,
+  );
+  if (!runtime) return null;
+  return requireTrustedWorkspaceRuntime(runtime, res) ? runtime : null;
 }
 
 export function resolveWorkspaceRuntimeWithLiveCompatibilityFromParam(
@@ -342,8 +365,7 @@ export function resolveContainedCwd(
   try {
     const resolved = fs.realpathSync(path.resolve(rawCwd));
     const root = fs.realpathSync(workspaceCwd);
-    const rel = path.relative(root, resolved);
-    if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+    if (isWithinRoot(resolved, root)) {
       return resolved;
     }
   } catch {
@@ -376,8 +398,7 @@ export function resolveContainedCwdOrFail(
   try {
     const resolved = fs.realpathSync(path.resolve(rawCwd));
     const root = fs.realpathSync(workspaceCwd);
-    const rel = path.relative(root, resolved);
-    if (!rel.startsWith('..') && !path.isAbsolute(rel)) {
+    if (isWithinRoot(resolved, root)) {
       return resolved;
     }
   } catch {

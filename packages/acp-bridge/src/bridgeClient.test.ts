@@ -48,7 +48,11 @@ import {
   type ClientMcpFrame,
 } from '@qwen-code/qwen-code-core';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
-import { BridgeClient } from './bridgeClient.js';
+import {
+  BridgeClient,
+  type BridgeClientDeferredArtifactBatch,
+  type BridgeClientSessionEntry,
+} from './bridgeClient.js';
 import {
   type LiveSpeakToUserHandler,
   MAX_SUB_SESSION_NAME_CHARS,
@@ -66,9 +70,15 @@ import {
   MID_TURN_RECONCILIATION_RING_SIZE,
   TODO_STOP_GUARD_CONTINUATION_CLAIM_METHOD,
 } from './bridgeTypes.js';
-import type { ClientMcpMessageSender } from './bridgeOptions.js';
+import type {
+  ClientMcpMessageSender,
+  CurrentSessionScheduledTaskCreateInfo,
+} from './bridgeOptions.js';
 import { CancelSentinelCollisionError } from './bridgeErrors.js';
-import { CANCEL_VOTE_SENTINEL } from './permissionMediator.js';
+import {
+  CANCEL_VOTE_SENTINEL,
+  MultiClientPermissionMediator,
+} from './permissionMediator.js';
 import { SessionArtifactStore } from './sessionArtifacts.js';
 import {
   SESSION_ATTACHMENT_MAX_ITEM_BYTES,
@@ -93,6 +103,13 @@ function makeClient(
     ownsSession?: (sessionId: string) => boolean;
     handler: ExternalToolGuardHandler;
   },
+  currentSessionTask?: {
+    resolveEntry: (sessionId?: string) => unknown;
+    ownsSession?: (sessionId: string) => boolean;
+    handler: NonNullable<
+      import('./bridgeOptions.js').BridgeOptions['onCreateCurrentSessionScheduledTask']
+    >;
+  },
 ): BridgeClient {
   const noPermissionFlow = () => {
     throw new Error('test: permission flow should not run in fs-path tests');
@@ -104,7 +121,9 @@ function makeClient(
   // required (policy/vote/forgetSession/peekSessionFor/pendingCount).
   const throwerMediator = { request: noPermissionFlow } as never;
   return new BridgeClient(
-    (managedGuard?.resolveEntry ?? noPermissionFlow) as never, // resolveEntry
+    (managedGuard?.resolveEntry ??
+      currentSessionTask?.resolveEntry ??
+      noPermissionFlow) as never, // resolveEntry
     noPermissionFlow as never, // resolvePendingRestoreEvents
     throwerMediator, // mediator (F3 Commit 3)
     0, // permissionTimeoutMs (disabled)
@@ -113,7 +132,9 @@ function makeClient(
     undefined,
     undefined,
     undefined,
-    managedGuard?.ownsSession ?? (() => true),
+    managedGuard?.ownsSession ??
+      currentSessionTask?.ownsSession ??
+      (() => true),
     undefined,
     undefined,
     undefined,
@@ -124,6 +145,10 @@ function makeClient(
     undefined,
     undefined,
     managedGuard?.handler,
+    undefined,
+    undefined,
+    undefined,
+    currentSessionTask?.handler,
   );
 }
 
@@ -1209,6 +1234,47 @@ describe('BridgeClient — A2UI session update publishing', () => {
   });
 });
 
+describe('BridgeClient — mode promotion fallback', () => {
+  it.each(['plan', 'auto-edit'])(
+    'publishes %s policy metadata without an onModePromoted callback',
+    async (currentModeId) => {
+      const publish = vi.fn();
+      const entry = { sessionId: 'sess:mode', events: { publish } };
+      const client = new BridgeClient(
+        (() => entry) as never,
+        vi.fn(),
+        { request: vi.fn(), cancelForPrompt: vi.fn() },
+        0,
+        Infinity,
+      );
+
+      await client.extNotification('qwen/notify/session/mode-update', {
+        v: 1,
+        sessionId: entry.sessionId,
+        currentModeId,
+        planExecutionMode: 'yolo',
+      });
+
+      const promoted = publish.mock.calls.find(
+        ([event]) => event.type === 'approval_mode_changed',
+      )?.[0];
+      expect(promoted).toMatchObject({
+        data: {
+          sessionId: entry.sessionId,
+          previous: 'default',
+          next: currentModeId,
+          persisted: false,
+        },
+      });
+      if (currentModeId === 'plan') {
+        expect(promoted.data.planExecutionMode).toBe('yolo');
+      } else {
+        expect(promoted.data).not.toHaveProperty('planExecutionMode');
+      }
+    },
+  );
+});
+
 describe('BridgeClient — original timestamp preservation', () => {
   const noPermissionFlow = () => {
     throw new Error('test: permission flow should not run');
@@ -1323,6 +1389,38 @@ describe('BridgeClient — token usage accounting', () => {
     // The sibling `_meta.durationMs` (LLM round-trip) rides through too; a frame
     // with no error/retry meta reports 0 for both API-health increments.
     expect(onTokenUsage).toHaveBeenCalledWith(1200, 340, 4200, 0, 0);
+  });
+
+  it('does not charge the metrics ring for a replayed timing frame', async () => {
+    // Paged transcript replay emits one empty-text frame per recorded request
+    // and tool call, carrying `_meta.timing` and deliberately no `_meta.usage`.
+    // A present `usage.durationMs` is what marks a frame as a live model round,
+    // so a timing frame must leave the token-burn and LLM-latency windows alone.
+    const onTokenUsage = vi.fn();
+    const client = makeClientWithTokenHook('sess:timing', onTokenUsage);
+
+    for (const timing of [
+      {
+        kind: 'request',
+        status: 'ok',
+        durationMs: 6544,
+        ttftMs: 2344,
+        startedAt: 1_760_000_000_000,
+        model: 'qwen3.8-max',
+      },
+      { kind: 'tool', durationMs: 16, callId: 'call-1', toolName: 'glob' },
+    ]) {
+      await client.sessionUpdate({
+        sessionId: 'sess:timing',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: '' },
+          _meta: { timing },
+        },
+      } as Parameters<BridgeClient['sessionUpdate']>[0]);
+    }
+
+    expect(onTokenUsage).not.toHaveBeenCalled();
   });
 
   it('forwards per-round model API error / retry increments from _meta', async () => {
@@ -1478,7 +1576,10 @@ describe('BridgeClient — create-sub-session extMethod dispatch', () => {
           prompt: string;
           completion: 'sent' | 'first-turn';
           model?: string;
+          groupId?: string;
           name?: string;
+          sourceType?: string;
+          sourceId?: string;
           callerSessionId?: string;
         }) => Promise<{
           sessionId: string;
@@ -1519,6 +1620,9 @@ describe('BridgeClient — create-sub-session extMethod dispatch', () => {
       completion: 'first-turn',
       model: 'm1',
       name: 'digest',
+      sourceType: 'default',
+      sourceId: 'scheduled_task_run:task-1',
+      groupId: 'group-1',
       callerSessionId: 'caller-1',
     });
 
@@ -1527,6 +1631,9 @@ describe('BridgeClient — create-sub-session extMethod dispatch', () => {
       completion: 'first-turn',
       model: 'm1',
       name: 'digest',
+      sourceType: 'default',
+      sourceId: 'scheduled_task_run:task-1',
+      groupId: 'group-1',
       callerSessionId: 'caller-1',
     });
     expect(res).toEqual({
@@ -1572,6 +1679,96 @@ describe('BridgeClient — create-sub-session extMethod dispatch', () => {
     await expect(
       client.extMethod(METHOD, { prompt: 'x', completion: 'weird' }),
     ).rejects.toThrow();
+    expect(onCreate).not.toHaveBeenCalled();
+  });
+
+  it('rejects malformed creator attribution', async () => {
+    const onCreate = vi.fn(async () => ({ sessionId: 'sub-source' }));
+    const client = makeClientWithCreateSubSession(onCreate);
+    await expect(
+      client.extMethod(METHOD, {
+        prompt: 'x',
+        completion: 'sent',
+        sourceId: 'task-1',
+        callerSessionId: 'caller-1',
+      }),
+    ).rejects.toThrow(/sourceType/);
+    expect(onCreate).not.toHaveBeenCalled();
+
+    await expect(
+      client.extMethod(METHOD, {
+        prompt: 'x',
+        completion: 'sent',
+        sourceType: 'scheduled_task',
+        sourceId: 'task-forge',
+        callerSessionId: 'caller-1',
+      }),
+    ).rejects.toThrow(/sourceType/);
+    expect(onCreate).not.toHaveBeenCalled();
+  });
+
+  it('rejects group routing outside a valid scheduled-task run', async () => {
+    const onCreate = vi.fn(async () => ({ sessionId: 'sub-group' }));
+    const client = makeClientWithCreateSubSession(onCreate);
+    const scheduledSource = {
+      sourceType: 'default',
+      sourceId: 'scheduled_task_run:task-1',
+    };
+
+    await expect(
+      client.extMethod(METHOD, {
+        prompt: 'x',
+        completion: 'sent',
+        groupId: 'group-1',
+        callerSessionId: 'caller-1',
+      }),
+    ).rejects.toThrow(/groupId/);
+    await expect(
+      client.extMethod(METHOD, {
+        prompt: 'x',
+        completion: 'sent',
+        groupId: '',
+        callerSessionId: 'caller-1',
+        ...scheduledSource,
+      }),
+    ).rejects.toThrow(/groupId/);
+    await expect(
+      client.extMethod(METHOD, {
+        prompt: 'x',
+        completion: 'sent',
+        groupId: 'g'.repeat(257),
+        callerSessionId: 'caller-1',
+        ...scheduledSource,
+      }),
+    ).rejects.toThrow(/groupId/);
+
+    expect(onCreate).not.toHaveBeenCalled();
+  });
+
+  it('rejects unsafe model and group routing values', async () => {
+    const onCreate = vi.fn(async () => ({ sessionId: 'sub-routing' }));
+    const client = makeClientWithCreateSubSession(onCreate);
+    const scheduledSource = {
+      sourceType: 'default',
+      sourceId: 'scheduled_task_run:task-1',
+    };
+
+    for (const params of [
+      { model: 'm'.repeat(257) },
+      { model: 'model\nqwen serve: forged' },
+      { groupId: 'group\nqwen serve: forged' },
+    ]) {
+      await expect(
+        client.extMethod(METHOD, {
+          prompt: 'x',
+          completion: 'sent',
+          callerSessionId: 'caller-1',
+          ...scheduledSource,
+          ...params,
+        }),
+      ).rejects.toThrow(/control characters|at most 256/i);
+    }
+
     expect(onCreate).not.toHaveBeenCalled();
   });
 
@@ -1646,6 +1843,175 @@ describe('BridgeClient — create-sub-session extMethod dispatch', () => {
       callerSessionId: 'caller-1',
     });
     expect(onCreate).toHaveBeenCalledTimes(1);
+
+    await client.extMethod(METHOD, {
+      prompt: 'x'.repeat(MAX_SUB_SESSION_PROMPT_CHARS + 512),
+      completion: 'sent',
+      sourceType: 'default',
+      sourceId: 'scheduled_task_run:task-1',
+      callerSessionId: 'caller-1',
+    });
+    expect(onCreate).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('BridgeClient — current-session scheduled-task dispatch', () => {
+  const request = {
+    callerSessionId: 'session-1',
+    promptId: 'prompt-1',
+    cron: '5 9 * * *',
+    prompt: 'continue the work',
+    recurring: true,
+  };
+
+  function makeCurrentSessionClient(
+    overrides: Record<string, unknown> = {},
+    ownsSession: (sessionId: string) => boolean = () => true,
+  ) {
+    const entry = {
+      sessionId: 'session-1',
+      workspaceCwd: '/workspace',
+      effectiveCwd: '/workspace',
+      promptActive: true,
+      activePromptId: 'prompt-1',
+      ...overrides,
+    };
+    const handler = vi.fn(
+      async (_info: CurrentSessionScheduledTaskCreateInfo) => ({
+        id: 'cron-1',
+        cron: request.cron,
+      }),
+    );
+    const client = makeClient(undefined, undefined, {
+      resolveEntry: (sessionId) =>
+        sessionId === entry.sessionId ? entry : undefined,
+      ownsSession,
+      handler,
+    });
+    return { client, entry, handler };
+  }
+
+  it('forwards only the bridge-owned active prompt', async () => {
+    const { client, handler } = makeCurrentSessionClient();
+
+    await expect(
+      client.extMethod(
+        SERVE_CONTROL_EXT_METHODS.createCurrentSessionScheduledTask,
+        request,
+      ),
+    ).resolves.toEqual({ id: 'cron-1', cron: request.cron });
+    expect(handler).toHaveBeenCalledWith({
+      ...request,
+      assertCallerPromptActive: expect.any(Function),
+    });
+  });
+
+  it.each(['prompt-1', 'background-1'])(
+    'accepts explicit scheduled-task ownership for %s during a handoff',
+    async (promptId) => {
+      const { client, handler } = makeCurrentSessionClient({
+        backgroundTurn: {
+          turnId: 'background-1',
+          taskId: 'task-1',
+          kind: 'agent',
+          startedAt: 100,
+        },
+      });
+      handler.mockImplementation(async (info) => {
+        info.assertCallerPromptActive();
+        return { id: 'cron-1', cron: request.cron };
+      });
+      await expect(
+        client.extMethod(
+          SERVE_CONTROL_EXT_METHODS.createCurrentSessionScheduledTask,
+          { ...request, promptId },
+        ),
+      ).resolves.toEqual({ id: 'cron-1', cron: request.cron });
+    },
+  );
+
+  it('lets the host revalidate the exact prompt before committing', async () => {
+    const { client, entry, handler } = makeCurrentSessionClient();
+    handler.mockImplementation(async (info) => {
+      info.assertCallerPromptActive();
+      entry.activePromptId = 'prompt-2';
+      expect(() => info.assertCallerPromptActive()).toThrow(/active prompt/i);
+      throw new Error('stale prompt');
+    });
+
+    await expect(
+      client.extMethod(
+        SERVE_CONTROL_EXT_METHODS.createCurrentSessionScheduledTask,
+        request,
+      ),
+    ).rejects.toThrow('stale prompt');
+  });
+
+  it('preserves scheduled-task business rejections as structured ACP errors', async () => {
+    const { client, handler } = makeCurrentSessionClient();
+    const rejection = new Error('The caller session has a pending interaction');
+    rejection.name = 'ExistingSessionScheduledTaskCreateError';
+    Object.assign(rejection, { status: 409, code: 'session_busy' });
+    handler.mockRejectedValueOnce(rejection);
+
+    const error = await client
+      .extMethod(
+        SERVE_CONTROL_EXT_METHODS.createCurrentSessionScheduledTask,
+        request,
+      )
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(RequestError);
+    expect(error).toMatchObject({
+      code: -32602,
+      message: 'The caller session has a pending interaction',
+      data: {
+        errorKind: 'session_busy',
+        status: 409,
+        hint: 'The caller session has a pending interaction',
+      },
+    });
+  });
+
+  it('rejects a forged session or prompt identity', async () => {
+    const { client, handler } = makeCurrentSessionClient(
+      {},
+      (sessionId) => sessionId === 'session-1',
+    );
+
+    await expect(
+      client.extMethod(
+        SERVE_CONTROL_EXT_METHODS.createCurrentSessionScheduledTask,
+        { ...request, callerSessionId: 'session-2' },
+      ),
+    ).rejects.toThrow(/callerSessionId/i);
+    await expect(
+      client.extMethod(
+        SERVE_CONTROL_EXT_METHODS.createCurrentSessionScheduledTask,
+        { ...request, promptId: 'prompt-2' },
+      ),
+    ).rejects.toThrow(/active prompt/i);
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { parentSessionId: 'parent-1' },
+    { sourceType: 'channel' },
+    { sourceType: 'scheduled_task' },
+    { sourceType: 'standalone' },
+    { sourceType: 'live_voice' },
+    { sourceType: 'unknown' },
+    { sourceId: 'source-1' },
+  ])('rejects an ineligible session source: %j', async (overrides) => {
+    const { client, handler } = makeCurrentSessionClient(overrides);
+
+    await expect(
+      client.extMethod(
+        SERVE_CONTROL_EXT_METHODS.createCurrentSessionScheduledTask,
+        request,
+      ),
+    ).rejects.toThrow(/source/i);
+    expect(handler).not.toHaveBeenCalled();
   });
 });
 
@@ -1977,6 +2343,9 @@ describe('BridgeClient — artifact ingress', () => {
       const fakeEntry = {
         sessionId,
         events: { publish },
+        artifactWorkspaceReady: true,
+        deferredArtifactBatches: [],
+        deferredArtifactInputCount: 0,
         artifacts: new SessionArtifactStore({
           sessionId,
           workspaceCwd: workspace,
@@ -2062,6 +2431,9 @@ describe('BridgeClient — artifact ingress', () => {
     const fakeEntry = {
       sessionId,
       events: { publish },
+      artifactWorkspaceReady: true,
+      deferredArtifactBatches: [] as BridgeClientDeferredArtifactBatch[],
+      deferredArtifactInputCount: 0,
       artifacts: {
         inputBatchLimit: () => 1,
         upsertMany,
@@ -2135,6 +2507,9 @@ describe('BridgeClient — artifact ingress', () => {
     const fakeEntry = {
       sessionId,
       events: { publish },
+      artifactWorkspaceReady: true,
+      deferredArtifactBatches: [] as BridgeClientDeferredArtifactBatch[],
+      deferredArtifactInputCount: 0,
       artifacts: {
         inputBatchLimit: () => 400,
         upsertMany,
@@ -2199,6 +2574,9 @@ describe('BridgeClient — artifact ingress', () => {
     const fakeEntry = {
       sessionId,
       events: { publish },
+      artifactWorkspaceReady: true,
+      deferredArtifactBatches: [],
+      deferredArtifactInputCount: 0,
       artifacts: {
         inputBatchLimit: () => 1,
         upsertMany,
@@ -2249,6 +2627,9 @@ describe('BridgeClient — artifact ingress', () => {
       const fakeEntry = {
         sessionId,
         events: { publish },
+        artifactWorkspaceReady: true,
+        deferredArtifactBatches: [],
+        deferredArtifactInputCount: 0,
         artifacts: new SessionArtifactStore({
           sessionId,
           workspaceCwd: workspace,
@@ -2313,6 +2694,9 @@ describe('BridgeClient — artifact ingress', () => {
       const fakeEntry = {
         sessionId,
         events: { publish },
+        artifactWorkspaceReady: true,
+        deferredArtifactBatches: [],
+        deferredArtifactInputCount: 0,
         artifacts: new SessionArtifactStore({
           sessionId,
           workspaceCwd: workspace,
@@ -2604,6 +2988,9 @@ describe('BridgeClient — artifact ingress', () => {
     const fakeEntry = {
       sessionId,
       events: { publish },
+      artifactWorkspaceReady: true,
+      deferredArtifactBatches: [],
+      deferredArtifactInputCount: 0,
       artifacts: {
         inputBatchLimit: () => 400,
         upsertMany,
@@ -2659,6 +3046,9 @@ describe('BridgeClient — artifact ingress', () => {
     const fakeEntry = {
       sessionId,
       events: { publish },
+      artifactWorkspaceReady: true,
+      deferredArtifactBatches: [],
+      deferredArtifactInputCount: 0,
       artifacts: {
         inputBatchLimit: () => 400,
         upsertMany: vi
@@ -2705,6 +3095,9 @@ describe('BridgeClient — artifact ingress', () => {
     const fakeEntry = {
       sessionId,
       events: { publish },
+      artifactWorkspaceReady: true,
+      deferredArtifactBatches: [],
+      deferredArtifactInputCount: 0,
       artifacts: {
         inputBatchLimit: () => 2,
         upsertMany,
@@ -2756,6 +3149,149 @@ describe('BridgeClient — artifact ingress', () => {
     }
   });
 
+  it('retains deferred artifact batches until each write succeeds', async () => {
+    const sessionId = 'sess:deferred-artifact-retry';
+    const upsertMany = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('transient artifact failure'))
+      .mockResolvedValue({ changes: [] });
+    const fakeEntry = {
+      sessionId,
+      events: { publish: vi.fn().mockReturnValue(true) },
+      artifactWorkspaceReady: false,
+      deferredArtifactBatches: [] as BridgeClientDeferredArtifactBatch[],
+      deferredArtifactInputCount: 0,
+      artifacts: { inputBatchLimit: () => 2, upsertMany },
+      pendingPermissionIds: new Set<string>(),
+      pendingInteractions: new Map(),
+      midTurnMessageQueue: [] as MidTurnQueueEntry[],
+      settledMidTurnMessageIds: [] as string[],
+    };
+    const client = new BridgeClient(
+      ((sid: string) => (sid === sessionId ? fakeEntry : undefined)) as never,
+      noPermissionFlow as never,
+      { request: noPermissionFlow } as never,
+      0,
+      Infinity,
+    );
+    const emit = (title: string) =>
+      client.extNotification('qwen/notify/session/artifact-event', {
+        sessionId,
+        artifacts: [{ title, url: `https://example.com/${title}` }],
+      });
+
+    await emit('one');
+    await emit('two');
+    fakeEntry.artifactWorkspaceReady = true;
+
+    await expect(
+      client.drainDeferredSessionArtifacts(fakeEntry as never),
+    ).rejects.toThrow('Deferred artifact ingestion failed');
+    expect(fakeEntry.deferredArtifactBatches).toHaveLength(2);
+    expect(fakeEntry.deferredArtifactInputCount).toBe(2);
+
+    await client.drainDeferredSessionArtifacts(fakeEntry as never);
+    expect(
+      upsertMany.mock.calls.map(([artifacts]) => artifacts[0]?.title),
+    ).toEqual(['one', 'one', 'two']);
+    expect(fakeEntry.deferredArtifactBatches).toEqual([]);
+    expect(fakeEntry.deferredArtifactInputCount).toBe(0);
+  });
+
+  it('defers a ready artifact batch when workspace preparation fails', async () => {
+    const sessionId = 'sess:deferred-artifact-prepare';
+    const upsertMany = vi.fn().mockResolvedValue({ changes: [] });
+    const clientRef: { current?: BridgeClient } = {};
+    const fakeEntry = {
+      sessionId,
+      events: { publish: vi.fn().mockReturnValue(true) },
+      artifactWorkspaceReady: true,
+      deferredArtifactBatches: [] as BridgeClientDeferredArtifactBatch[],
+      deferredArtifactInputCount: 0,
+      artifacts: { inputBatchLimit: () => 2, upsertMany },
+      prepareArtifactWorkspace: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('transient preparation failure'))
+        .mockImplementation(() =>
+          clientRef.current!.drainDeferredSessionArtifacts(fakeEntry as never),
+        ),
+      pendingPermissionIds: new Set<string>(),
+      pendingInteractions: new Map(),
+      midTurnMessageQueue: [] as MidTurnQueueEntry[],
+      settledMidTurnMessageIds: [] as string[],
+    };
+    const client = new BridgeClient(
+      ((sid: string) => (sid === sessionId ? fakeEntry : undefined)) as never,
+      noPermissionFlow as never,
+      { request: noPermissionFlow } as never,
+      0,
+      Infinity,
+    );
+    clientRef.current = client;
+    const emit = (title: string) =>
+      client.extNotification('qwen/notify/session/artifact-event', {
+        sessionId,
+        artifacts: [{ title, url: `https://example.com/${title}` }],
+      });
+
+    await expect(emit('one')).resolves.toBeUndefined();
+    expect(upsertMany).not.toHaveBeenCalled();
+    expect(fakeEntry.deferredArtifactBatches).toHaveLength(1);
+    expect(fakeEntry.deferredArtifactInputCount).toBe(1);
+
+    await emit('two');
+    expect(
+      upsertMany.mock.calls.map(([artifacts]) => artifacts[0]?.title),
+    ).toEqual(['one', 'two']);
+    expect(fakeEntry.deferredArtifactBatches).toEqual([]);
+    expect(fakeEntry.deferredArtifactInputCount).toBe(0);
+  });
+
+  it('caps deferred artifacts across batches before workspace activation', async () => {
+    const sessionId = 'sess:deferred-artifact-cap';
+    const upsertMany = vi.fn().mockResolvedValue({ changes: [] });
+    const fakeEntry = {
+      sessionId,
+      events: { publish: vi.fn().mockReturnValue(true) },
+      artifactWorkspaceReady: false,
+      deferredArtifactBatches: [] as BridgeClientDeferredArtifactBatch[],
+      deferredArtifactInputCount: 0,
+      artifacts: { inputBatchLimit: () => 2, upsertMany },
+      pendingPermissionIds: new Set<string>(),
+      pendingInteractions: new Map(),
+      midTurnMessageQueue: [] as MidTurnQueueEntry[],
+      settledMidTurnMessageIds: [] as string[],
+    };
+    const client = new BridgeClient(
+      ((sid: string) => (sid === sessionId ? fakeEntry : undefined)) as never,
+      noPermissionFlow as never,
+      { request: noPermissionFlow } as never,
+      0,
+      Infinity,
+    );
+    const emit = (title: string) =>
+      client.extNotification('qwen/notify/session/artifact-event', {
+        sessionId,
+        artifacts: [{ title, url: `https://example.com/${title}` }],
+      });
+
+    await emit('one');
+    await emit('two');
+    await emit('three');
+    expect(fakeEntry.deferredArtifactInputCount).toBe(2);
+    expect(
+      fakeEntry.deferredArtifactBatches.map(
+        (batch) => batch.artifacts[0]?.title,
+      ),
+    ).toEqual(['two', 'three']);
+
+    fakeEntry.artifactWorkspaceReady = true;
+    await client.drainDeferredSessionArtifacts(fakeEntry as never);
+    expect(
+      upsertMany.mock.calls.map(([artifacts]) => artifacts[0]?.title),
+    ).toEqual(['two', 'three']);
+  });
+
   it('stores hook artifact events for child-initiated turns', async () => {
     const sessionId = 'sess:child-artifacts';
     const publish = vi.fn().mockReturnValue(true);
@@ -2765,6 +3301,9 @@ describe('BridgeClient — artifact ingress', () => {
     const fakeEntry = {
       sessionId,
       events: { publish },
+      artifactWorkspaceReady: true,
+      deferredArtifactBatches: [],
+      deferredArtifactInputCount: 0,
       artifacts: new SessionArtifactStore({
         sessionId,
         workspaceCwd: workspace,
@@ -3207,6 +3746,7 @@ describe('BridgeClient — mid-turn queue drain (craft/drainMidTurnQueue)', () =
           settledMidTurnMessageIds?: string[];
           pendingPromptList?: PendingPromptEntry[];
           events: { publish: ReturnType<typeof vi.fn> };
+          backgroundTurn?: BridgeClientSessionEntry['backgroundTurn'];
           activePromptId?: string;
           promptActive?: boolean;
           attachments?: SessionAttachmentStore;
@@ -3236,6 +3776,84 @@ describe('BridgeClient — mid-turn queue drain (craft/drainMidTurnQueue)', () =
       ownsSession as never,
     );
   }
+
+  it.each(['new-rpc', 'old-auto', 'unknown', 42])(
+    'validates drain ownership before removing steering: %s',
+    async (promptId) => {
+      const publish = vi.fn().mockReturnValue(true);
+      const queue = [{ messageId: 'mid-1', text: 'Check the result' }];
+      const client = makeClientWithEntry('sess:drain', {
+        sessionId: 'sess:drain',
+        promptActive: true,
+        activePromptId: 'new-rpc',
+        backgroundTurn: {
+          turnId: 'old-auto',
+          taskId: 'task',
+          kind: 'agent',
+          startedAt: 1,
+        },
+        midTurnMessageQueue: queue,
+        events: { publish },
+      });
+      const result = await client.extMethod('craft/drainMidTurnQueue', {
+        sessionId: 'sess:drain',
+        promptId,
+      });
+      if (promptId === 'new-rpc') {
+        expect(result['messages']).toEqual(['Check the result']);
+        expect(queue).toHaveLength(0);
+        expect(publish).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: 'mid_turn_message_injected',
+            promptId,
+          }),
+        );
+      } else {
+        expect(result['messages']).toEqual([]);
+        expect(queue).toEqual([
+          { messageId: 'mid-1', text: 'Check the result' },
+        ]);
+        expect(publish).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it('lets a background-only execution drain and claim its continuation', async () => {
+    const queue = [{ messageId: 'mid-1', text: 'Check the result' }];
+    const settledMidTurnMessageIds: string[] = [];
+    const client = makeClientWithEntry('sess:drain', {
+      sessionId: 'sess:drain',
+      promptActive: false,
+      backgroundTurn: {
+        turnId: 'old-auto',
+        taskId: 'task',
+        kind: 'agent',
+        startedAt: 1,
+      },
+      midTurnMessageQueue: queue,
+      settledMidTurnMessageIds,
+      pendingPromptList: [],
+      events: { publish: vi.fn().mockReturnValue(true) },
+    });
+    await expect(
+      client.extMethod('craft/claimTodoStopGuardContinuation', {
+        sessionId: 'sess:drain',
+      }),
+    ).resolves.toEqual({ claimed: false, hasQueuedPrompt: false });
+    await expect(
+      client.extMethod('craft/claimTodoStopGuardContinuation', {
+        sessionId: 'sess:drain',
+        promptId: 'old-auto',
+      }),
+    ).resolves.toEqual({ claimed: true, hasQueuedPrompt: false });
+    const result = await client.extMethod('craft/drainMidTurnQueue', {
+      sessionId: 'sess:drain',
+      promptId: 'old-auto',
+    });
+    expect(result['messages']).toEqual(['Check the result']);
+    expect(queue).toEqual([]);
+    expect(settledMidTurnMessageIds).toEqual(['mid-1']);
+  });
 
   it('drains the queue, returns the messages, and publishes one injected frame', async () => {
     const publish = vi.fn().mockReturnValue(true);
@@ -4474,5 +5092,213 @@ describe('BridgeClient — reverse tool channel (qwen/control/client_mcp/message
       .catch((e: unknown) => e);
     expect(err).toBeInstanceOf(RequestError);
     expect((err as RequestError).code).toBe(-32601);
+  });
+});
+
+describe('background execution ownership', () => {
+  it.each(['rpc', 'background', 'ordinary'] as const)(
+    'keeps terminal sequence ownership during %s execution',
+    async (owner) => {
+      const publish = vi.fn();
+      const entry = {
+        sessionId: 'session',
+        promptActive: owner !== 'background',
+        activePromptId: 'P',
+        activePromptOriginatorClientId: 'C',
+        backgroundTurn:
+          owner === 'ordinary'
+            ? undefined
+            : {
+                turnId: 'B',
+                taskId: 'task',
+                kind: 'agent',
+                startedAt: 1,
+              },
+        events: { publish },
+      };
+      const client = new BridgeClient(
+        (() => entry) as never,
+        vi.fn(),
+        { request: vi.fn(), cancelForPrompt: vi.fn() },
+        0,
+        Infinity,
+      );
+      await client.extNotification('qwen/notify/session/terminal-sequence', {
+        v: 1,
+        sessionId: 'session',
+        sequence: '\u001b]0;title\u0007',
+      });
+      expect(publish).toHaveBeenCalledExactlyOnceWith({
+        type: 'terminal_sequence',
+        data: { sequence: '\u001b]0;title\u0007' },
+        promptId: owner === 'background' ? 'B' : 'P',
+        ...(owner === 'background' ? {} : { originatorClientId: 'C' }),
+      });
+    },
+  );
+
+  it('rejects malformed background descriptors before resolving a session', async () => {
+    const client = makeClient();
+    await expect(
+      client.extMethod('_qwencode/start_turn', {
+        sessionId: 'session',
+        source: 'background_notification',
+        turnId: 'notification',
+        taskId: 'task',
+        kind: ['agent'],
+        startedAt: 1000,
+      }),
+    ).resolves.toEqual({ accepted: false });
+  });
+
+  it('keeps explicit updates and permission requests off a preadmitted user prompt', async () => {
+    const backgroundTurn = {
+      turnId: 'notification-1',
+      taskId: 'Explore-1',
+      kind: 'agent' as const,
+      startedAt: 1000,
+    };
+    const publish = vi.fn().mockReturnValue(true);
+    const entry = {
+      sessionId: 'session',
+      activePromptId: 'new-user',
+      promptActive: true,
+      activePromptOriginatorClientId: 'new-client',
+      backgroundTurn,
+      events: { publish },
+      pendingPermissionIds: new Set<string>(),
+      pendingInteractions: new Map(),
+    };
+    const request = vi.fn(async () => ({
+      kind: 'cancelled' as const,
+      reason: 'session_closed' as const,
+    }));
+    const client = new BridgeClient(
+      (() => entry) as never,
+      () => undefined,
+      { request } as never,
+      0,
+      Infinity,
+    );
+    const prepared = client.prepareSessionUpdateFrames(
+      {
+        sessionId: 'session',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'old task result' },
+          _meta: { backgroundTurn },
+        },
+      },
+      entry as never,
+    );
+    expect(prepared.frames[0]).toMatchObject({ promptId: 'notification-1' });
+    expect(prepared.frames[0].originatorClientId).toBeUndefined();
+    const completed = client.prepareSessionUpdateFrames(
+      {
+        sessionId: 'session',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'completed' },
+          _meta: { source: 'background_task_completed' },
+        },
+      },
+      entry as never,
+    );
+    expect(completed.frames[0].promptId).toBeUndefined();
+    await client.requestPermission({
+      sessionId: 'session',
+      _meta: { backgroundTurn },
+      toolCall: { toolCallId: 'call', title: 'run', kind: 'execute' },
+      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+    });
+    await expect(
+      client.requestPermission({
+        sessionId: 'session',
+        _meta: {
+          backgroundTurn: { ...backgroundTurn, turnId: 'finished-old-turn' },
+        },
+        toolCall: { toolCallId: 'stale', title: 'stale tool', kind: 'execute' },
+        options: [],
+      }),
+    ).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledWith(
+      expect.objectContaining({
+        promptId: 'notification-1',
+        originatorClientId: undefined,
+      }),
+      0,
+    );
+    expect(publish).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'permission_request',
+        promptId: 'notification-1',
+      }),
+    );
+  });
+
+  it('cancels the finished turn’s orphaned approvals but not a live prompt’s', async () => {
+    const backgroundTurn = {
+      turnId: 'notification-1',
+      taskId: 'task',
+      kind: 'agent' as const,
+      startedAt: 1000,
+    };
+    const publish = vi.fn().mockReturnValue(true);
+    const entry = {
+      sessionId: 'session',
+      promptActive: true,
+      activePromptId: 'user-1',
+      backgroundTurn,
+      events: { publish },
+      pendingPermissionIds: new Set<string>(),
+      pendingInteractions: new Map<string, unknown>(),
+    };
+    const mediator = new MultiClientPermissionMediator('first-responder', {
+      emit: () => {},
+      audit: {
+        recordRequested: () => {},
+        recordVoted: () => {},
+        recordForbidden: () => {},
+        recordResolved: () => {},
+        recordTimeout: () => {},
+      },
+      now: () => Date.now(),
+      votersForSession: () => new Set<string>(),
+    });
+    const client = new BridgeClient(
+      (() => entry) as never,
+      () => undefined,
+      mediator,
+      0,
+      Infinity,
+    );
+
+    const turnApproval = client.requestPermission({
+      sessionId: 'session',
+      _meta: { backgroundTurn },
+      toolCall: { toolCallId: 'call-bg', title: 'run', kind: 'execute' },
+      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+    });
+    const promptApproval = client.requestPermission({
+      sessionId: 'session',
+      toolCall: { toolCallId: 'call-fg', title: 'run', kind: 'execute' },
+      options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }],
+    });
+    expect(entry.pendingPermissionIds.size).toBe(2);
+
+    client.finishBackgroundTurn('session', 'notification-1', 'end_turn');
+
+    await expect(turnApproval).resolves.toMatchObject({
+      outcome: { outcome: 'cancelled' },
+    });
+    expect(entry.pendingPermissionIds.size).toBe(1);
+    expect(entry.pendingInteractions.size).toBe(1);
+    // The live prompt's approval stays pending for its own lifecycle.
+    mediator.forgetSession('session');
+    await expect(promptApproval).resolves.toMatchObject({
+      outcome: { outcome: 'cancelled' },
+    });
+    expect(entry.pendingPermissionIds.size).toBe(0);
   });
 });
