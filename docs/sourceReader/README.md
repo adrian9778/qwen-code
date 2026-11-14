@@ -1,8 +1,8 @@
 # docs/sourceReader 总目录
 
 > **场景**：本目录是 `qwen-code` 的“新手重构级指南”文档库，按“简单框架 → 全路径例子 → 逐步详解 → 补齐全部逻辑”四层推进。
-> **时间**：2026-08-21 CST。
-> **工具版本**：仓库 `@qwen-code/qwen-code` 当前工作区版本 `0.21.14`；Node.js 要求 `>=22`；文档引用源码时以当前工作区源码为权威。
+> **时间**：2026-11-14 CST。
+> **工具版本**：仓库 `@qwen-code/qwen-code` 当前工作区版本 `0.27.2`；Node.js 要求 `>=22`；文档引用源码时以当前工作区源码为权威。
 
 > **阅读说明**：源码行号只用于定位，不视为稳定 API。若本地已有后续修改，以当前源码为准。基础命令见仓库根目录 `AGENTS.md`，常用命令包括 `npm install`、`npm run build`、`npm run bundle`、`npm run dev`、`npm run typecheck`、`npm run lint`、`npm run format`。
 
@@ -41,7 +41,7 @@
 
 | 顺序 | 文档 | 内容 |
 | --- | --- | --- |
-| 4 | [04-核心模块与类关系.md](04-核心模块与类关系.md) | `Config`、`GeminiClient`、`Turn`、`GeminiChat`、`BaseLlmClient`、`ContentGenerator` 等核心类关系 |
+| 4 | [04-核心模块与类关系.md](04-核心模块与类关系.md) | `Config`、`LlmClient`、`Turn`、`LlmChat`、`BaseLlmClient`、`ContentGenerator` 等核心类关系 |
 | 5 | [05-API与接口设计.md](05-API与接口设计.md) | 包导出、核心接口、事件类型、工具接口、ACP 接口、HTTP 路由 |
 | 6 | [06-配置与数据流.md](06-配置与数据流.md) | settings、config、环境变量、模型配置、工具注册、MCP、hooks、memory |
 | 7 | [07-工具执行与权限.md](07-工具执行与权限.md) | `ToolRegistry`、`CoreToolScheduler`、权限流、工具批处理、文件/Shell/编辑工具 |
@@ -73,7 +73,7 @@ flowchart TD
 
 ## 版本钉死说明
 
-- 本目录文档基于当前工作区源码生成，仓库版本为 `0.21.14`。
+- 本目录文档基于当前工作区源码生成，仓库版本为 `0.27.2`。
 - 源码引用格式为 `文件: 相对路径, 第 N-M 行`，行号会随版本变化。
 - 若需要复现或改造，请以当前工作区源码为准，不要只依赖文档中的行号。
 

@@ -3,8 +3,8 @@
 # ACP 桥与会话生命周期
 
 > **场景**：补齐 daemon 与 `qwen --acp` 子进程之间的 ACP 桥、NDJSON 传输、权限、事件、会话创建/恢复/prompt/cancel 等生命周期逻辑。
-> **时间**：2026-08-21 CST。
-> **工具版本**：仓库 `@qwen-code/qwen-code` 当前工作区版本 `0.21.14`；Node.js 要求 `>=22`。
+> **时间**：2026-11-14 CST。
+> **工具版本**：仓库 `@qwen-code/qwen-code` 当前工作区版本 `0.27.2`；Node.js 要求 `>=22`。
 
 > **阅读说明**：本文是第四层模块补齐文档。源码行号只用于定位，不视为稳定 API；当前工作区源码为权威。
 
@@ -133,17 +133,17 @@ daemon 通过 `BridgeClient` 与 ACP agent 通信。
 
 ### 5.3 源码索引
 
-| 动作 | 源码 |
-| --- | --- |
-| `createAcpSessionBridge` | `packages/acp-bridge/src/bridge.ts, 第 2503 行起` |
-| bridge 类型 | `packages/acp-bridge/src/bridgeTypes.ts` |
-| bridge 错误 | `packages/acp-bridge/src/bridgeErrors.ts` |
-| 权限 | `packages/acp-bridge/src/permission.ts`、`permissionMediator.ts` |
-| 事件总线 | `packages/acp-bridge/src/eventBus.ts` |
-| 会话恢复超时 | `packages/acp-bridge/src/session-restore-timeout.ts` |
-| 会话来源 | `packages/acp-bridge/src/session-source.ts` |
-| 会话 artifacts | `packages/acp-bridge/src/sessionArtifacts.ts` |
-| 会话附件 | `packages/acp-bridge/src/sessionAttachments.ts` |
+`bridge.ts` 现在是薄转发层（全文件仅 23 行），`createAcpSessionBridge`（第 18 行）只调用 `createSessionControlPlane` + `createChannelHarness`。真正的实现拆到了：
+
+| 文件 | 行号 | 职责 |
+| --- | --- | --- |
+| `packages/acp-bridge/src/session-control-plane.ts` | `createSessionControlPlane` 第 2500 行起（全文件约 17400 行） | channel 生命周期、session spawn/restore、prompt queue、permissions、events、shutdown |
+| `packages/acp-bridge/src/channel-harness.ts` | 约 530 行 | channel 包装与通信 |
+| `packages/acp-bridge/src/bridge.ts` | 第 18 行 | 转发层（`createHttpAcpBridge` 为 deprecated 别名） |
+
+control-plane 还包含子模块：`session-attachment-uploads.ts`、`session-startup-config.ts`、`session-status-retention.ts`、`session-sources.ts`、`daemonEventTypes.ts`、`generation-stream.ts`、`compactionEngine.ts`、`idle-channel-reclamation.ts`。
+
+其余类型/工具仍在：`bridgeTypes.ts`、`bridgeErrors.ts`、`permission.ts`、`permissionMediator.ts`、`eventBus.ts`、`session-restore-timeout.ts`、`session-source.ts`、`sessionArtifacts.ts`、`sessionAttachments.ts`。
 
 ---
 
@@ -168,10 +168,13 @@ daemon 通过 `BridgeClient` 与 ACP agent 通信。
 
 | 动作 | 源码 |
 | --- | --- |
-| `QwenAgent.newSession` | `packages/cli/src/acp-integration/acpAgent.ts, 第 5191 行` |
-| `QwenAgent.loadSession` | `packages/cli/src/acp-integration/acpAgent.ts, 第 5274 行` |
-| `QwenAgent.prompt` | `packages/cli/src/acp-integration/acpAgent.ts, 第 6049 行` |
-| `QwenAgent.cancel` | `packages/cli/src/acp-integration/acpAgent.ts, 第 6172 行` |
+| `QwenAgent` 类 | `packages/cli/src/acp-integration/acpAgent.ts, 第 3965 行` |
+| `QwenAgent.newSession` | `packages/cli/src/acp-integration/acpAgent.ts, 第 5902 行` |
+| `QwenAgent.loadSession` | `packages/cli/src/acp-integration/acpAgent.ts, 第 6097 行` |
+| `QwenAgent.prompt` | `packages/cli/src/acp-integration/acpAgent.ts, 第 7279 行` |
+| `QwenAgent.cancel` | `packages/cli/src/acp-integration/acpAgent.ts, 第 7437 行` |
+| `QwenAgent.newSessionConfig` | `packages/cli/src/acp-integration/acpAgent.ts, 第 16523 行` |
+| `QwenAgent.createAndStoreSession` | `packages/cli/src/acp-integration/acpAgent.ts, 第 17647 行` |
 
 ---
 
@@ -203,13 +206,16 @@ daemon 通过 `BridgeClient` 与 ACP agent 通信。
 
 | 动作 | 源码 |
 | --- | --- |
-| `Session` 类 | `packages/cli/src/acp-integration/session/Session.ts, 第 1757 行` |
-| `prompt` | `packages/cli/src/acp-integration/session/Session.ts, 第 3705 行` |
-| `#executePrompt` | `packages/cli/src/acp-integration/session/Session.ts, 第 4289 行` |
-| `#executePromptInner` | `packages/cli/src/acp-integration/session/Session.ts, 第 4332 行` |
-| `#sendMessageStreamWithAutoCompression` | `packages/cli/src/acp-integration/session/Session.ts, 第 6416 行` |
-| `runToolCalls` | `packages/cli/src/acp-integration/session/Session.ts, 第 8872 行` |
-| `runTool` | `packages/cli/src/acp-integration/session/Session.ts, 第 9554 行` |
+| `Session` 类 | `packages/cli/src/acp-integration/session/Session.ts, 第 2702 行` |
+| `prompt` | `packages/cli/src/acp-integration/session/Session.ts, 第 5956 行` |
+| `#executePrompt` | `packages/cli/src/acp-integration/session/Session.ts, 第 6956 行` |
+| `#executePromptInner` | `packages/cli/src/acp-integration/session/Session.ts, 第 7102 行` |
+| `#sendMessageStreamWithAutoCompression` | `packages/cli/src/acp-integration/session/Session.ts, 第 11233 行` |
+| `runToolCalls` | `packages/cli/src/acp-integration/session/Session.ts, 第 16092 行` |
+| `runTool` | `packages/cli/src/acp-integration/session/Session.ts, 第 17021 行` |
+| `#runsToolsOnSharedBatch` | `packages/cli/src/acp-integration/session/Session.ts, 第 15760 行` |
+
+> `Session` 现可走 `runAgentLoop` 共享模型轮 + 共享工具批（`#runsToolsOnSharedBatch()`，判断条件排除 live tools 会话和 agent-host 会话），可选 event-bus 版（`useEventBus: isEventBusAgentLoopEnabled('acp')`）。Agent Host 会话经 `createAgentHostToolInvocationGuard`（`Session.ts:17826`）保护。
 
 ---
 
@@ -226,13 +232,15 @@ flowchart TD
   G --> H[prompt]
   H --> I[#executePrompt]
   I --> J[#executePromptInner]
-  J --> K[#sendMessageStreamWithAutoCompression]
-  K --> L[GeminiClient / 模型流]
-  L --> M{工具调用?}
-  M -->|是| N[runToolCalls / runTool]
-  N --> L
-  M -->|否| O[事件回传 bridge]
-  O --> P[HTTP / ACP 客户端]
+  J --> K{共享批?}
+  K -->|是| L[runAgentLoop / runToolBatch]
+  K -->|否| M[#sendMessageStreamWithAutoCompression]
+  M --> N[LlmClient / 模型流]
+  N --> O{工具调用?}
+  O -->|是| P[runToolCalls / runTool]
+  P --> N
+  O -->|否| Q[事件回传 bridge]
+  Q --> R[HTTP / ACP 客户端]
 ```
 
 ---

@@ -1,8 +1,8 @@
 # 00-docs-style-guide
 
 > **场景**：本文件不是正文章节，而是 `docs/sourceReader` 文档库的写作规范、目录规划与交付检查清单。
-> **时间**：2026-08-21 CST。
-> **工具版本**：仓库 `@qwen-code/qwen-code` 当前工作区版本 `0.21.14`；Node.js 要求 `>=22`；文档引用源码时以当前工作区源码为权威。
+> **时间**：2026-11-14 CST。
+> **工具版本**：仓库 `@qwen-code/qwen-code` 当前工作区版本 `0.27.2`；Node.js 要求 `>=22`；文档引用源码时以当前工作区源码为权威。
 
 > **阅读说明**：本文档库的目标是“新手重构级指南”：先建立系统骨架，再走一个最小全路径例子，再逐步拆解主链路，最后补齐源码中的全部逻辑与技术点。所有源码行号只用于定位，不视为稳定 API。
 
@@ -79,7 +79,7 @@
 | `01-简单框架-系统骨架.md` | 第一层 | CLI、core、tools、ACP bridge、serve daemon、providers 的骨架与主数据流 |
 | `02-简单例子-全路径走读.md` | 第二层 | `qwen -p "..."` 非交互 CLI 全路径，含 ASCII 流程与 Mermaid 时序图 |
 | `03-详细逐步说明-主链路拆解.md` | 第三层 | 从 CLI 入口到模型流、工具执行、输出适配器的逐步拆解 |
-| `04-核心模块与类关系.md` | 第四层 | `Config`、`GeminiClient`、`Turn`、`GeminiChat`、`BaseLlmClient`、`ContentGenerator` 等核心类关系 |
+| `04-核心模块与类关系.md` | 第四层 | `Config`、`LlmClient`、`Turn`、`LlmChat`、`BaseLlmClient`、`ContentGenerator` 等核心类关系 |
 | `05-API与接口设计.md` | 第四层 | 包导出、核心接口、事件类型、工具接口、ACP 接口、HTTP 路由 |
 | `06-配置与数据流.md` | 第四层 | settings、config、环境变量、模型配置、工具注册、MCP、hooks、memory |
 | `07-工具执行与权限.md` | 第四层 | `ToolRegistry`、`CoreToolScheduler`、权限流、工具批处理、文件/Shell/编辑工具 |
