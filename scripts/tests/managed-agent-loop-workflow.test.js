@@ -32,12 +32,34 @@ describe('Managed loop CI coverage', () => {
     expect(job.strategy.matrix.loop).toEqual(['shared', 'kernel']);
     expect(job.strategy['fail-fast']).toBe(false);
     expect(workflow.permissions).toEqual({ contents: 'read' });
-    expect(workflow.on.pull_request.paths).toEqual(
-      expect.arrayContaining([
-        'packages/core/**',
-        'packages/cli/**',
+    // Exact set, not arrayContaining: the negatives below (`!packages/cli/src/ui/**`
+    // and the generic test/snapshot excludes) narrow this lane away from TUI-only
+    // and test-only changes; a floor still passes when a later PR drops one.
+    expect([...workflow.on.pull_request.paths].sort()).toEqual(
+      [
+        '!**/*.md',
+        '!packages/**/*.spec.*',
+        '!packages/**/*.test.*',
+        '!packages/**/__snapshots__/**',
+        '!packages/**/__tests__/**',
+        '!packages/cli/src/ui/**',
+        '.github/actions/**',
+        '.github/workflows/managed-agent-loop.yml',
+        'integration-tests/cli/_daemon-harness.ts',
+        'integration-tests/fake-openai-server.ts',
+        'integration-tests/helpers/daemon-process.ts',
+        'integration-tests/helpers/hosted-*',
         'integration-tests/managed-loop/**',
-      ]),
+        'integration-tests/vitest.config.ts',
+        'integration-tests/vitest.managed-loop.config.ts',
+        'package.json',
+        'packages/acp-bridge/**',
+        'packages/cli/**',
+        'packages/core/**',
+        'packages/sdk-typescript/**',
+        'pnpm-lock.yaml',
+        'scripts/tests/managed-agent-loop-workflow.test.js',
+      ].sort(),
     );
   });
 
@@ -69,6 +91,36 @@ describe('Managed loop CI coverage', () => {
       step.uses?.startsWith('actions/upload-artifact@'),
     );
     expect(upload.if).toBe('${{ always() }}');
+  });
+
+  it('preflights the fleet host before installing on it', () => {
+    // This lane joined the persistent fleet with the trusted-PR routing split,
+    // and every other heavy ecs-qwen lane fails fast on a saturated host before
+    // it installs and builds. Without the gate a trusted PR that lands on a
+    // host at its disk or inode floor reaches `Install dependencies` and dies
+    // mid-build, which reads as a loop regression on the lane whose job is
+    // telling that apart from a host fault.
+    const gate = job.steps.find(
+      (step) => step.name === 'Disk floor gate (self-hosted)',
+    );
+    expect(gate.if).toBe("${{ runner.environment == 'self-hosted' }}");
+    expect(gate.env).toEqual({
+      DISK_FLOOR_MIN_FREE_KB: '8388608',
+      DISK_FLOOR_MAX_USED_PCT: '85',
+    });
+    // The invocation and its position are what make the gate act: a gutted
+    // `run:` that keeps the name and both overrides, or a gate below the
+    // install it protects, must red here.
+    expect(gate.run).toBe(
+      'bash .github/scripts/check-disk-floor.sh "${GITHUB_WORKSPACE}" "${RUNNER_TEMP:-/tmp}"',
+    );
+    const names = job.steps.map((step) => step.name);
+    expect(names.indexOf('Disk floor gate (self-hosted)')).toBeGreaterThan(
+      names.indexOf('Recreate runner Git metadata'),
+    );
+    expect(names.indexOf('Disk floor gate (self-hosted)')).toBeLessThan(
+      names.indexOf('Install dependencies'),
+    );
   });
 
   it('fails the actual completion guard when a path was skipped or its evidence is absent', () => {
